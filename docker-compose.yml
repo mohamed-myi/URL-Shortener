@@ -1,0 +1,146 @@
+services:
+  postgres:
+    image: postgres:15
+    restart: on-failure
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-shrinkme}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shrinkme123}
+      POSTGRES_DB: ${POSTGRES_DB:-shrinkme}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./services/shortener/migrations/001_init.sql:/docker-entrypoint-initdb.d/sql/shortener-001.sql:ro
+      - ./services/analytics/migrations/001_init.sql:/docker-entrypoint-initdb.d/sql/analytics-001.sql:ro
+      - ./scripts/db-init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-shrinkme} -d ${POSTGRES_DB:-shrinkme}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shrinkme_net
+
+  redis:
+    image: redis:7-alpine
+    restart: on-failure
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shrinkme_net
+
+  shortener:
+    build:
+      context: ./services/shortener
+      dockerfile: Dockerfile
+    restart: on-failure
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      HTTP_PORT: ${SHORTENER_PORT:-8080}
+      BASE_URL: ${SHORTENER_BASE_URL:-http://localhost:8080}
+      DATABASE_URL: postgres://${POSTGRES_USER:-shrinkme}:${POSTGRES_PASSWORD:-shrinkme123}@postgres:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-shrinkme}?sslmode=disable
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      ANALYTICS_CHANNEL: ${ANALYTICS_CHANNEL:-click_events}
+      ANALYTICS_STREAM: ${ANALYTICS_STREAM:-click_events}
+      PG_MAX_CONNS: ${PG_MAX_CONNS:-25}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-100}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FILE_PATH: ${SHORTENER_LOG_FILE_PATH:-}
+    ports:
+      - "8080:8080"
+    networks:
+      - shrinkme_net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.shortener.rule=Path(`/api/v1/shorten`) || PathRegexp(`^/[A-Za-z0-9]{8}$`) || Path(`/health`)"
+      - "traefik.http.routers.shortener.entrypoints=web"
+      - "traefik.http.routers.shortener.priority=100"
+      - "traefik.http.services.shortener.loadbalancer.server.port=8080"
+
+  analytics:
+    build:
+      context: ./services/analytics
+      dockerfile: Dockerfile
+    restart: on-failure
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      HTTP_PORT: ${ANALYTICS_PORT:-8081}
+      DATABASE_URL: postgres://${POSTGRES_USER:-shrinkme}:${POSTGRES_PASSWORD:-shrinkme123}@postgres:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-shrinkme}?sslmode=disable
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      ANALYTICS_CHANNEL: ${ANALYTICS_CHANNEL:-click_events}
+      ANALYTICS_STREAM: ${ANALYTICS_STREAM:-click_events}
+      ANALYTICS_CONSUMER_GROUP: ${ANALYTICS_CONSUMER_GROUP:-analytics-workers}
+      ANALYTICS_CONSUMER_NAME: ${ANALYTICS_CONSUMER_NAME:-}
+      ANALYTICS_DLQ_STREAM: ${ANALYTICS_DLQ_STREAM:-click_events_dlq}
+      PG_MAX_CONNS: ${PG_MAX_CONNS:-25}
+      CLICK_RETENTION_DAYS: ${CLICK_RETENTION_DAYS:-90}
+      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/data/GeoLite2-City.mmdb}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FILE_PATH: ${ANALYTICS_LOG_FILE_PATH:-}
+    ports:
+      - "8081:8081"
+    networks:
+      - shrinkme_net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.analytics.rule=PathPrefix(`/api/v1/analytics`)"
+      - "traefik.http.routers.analytics.entrypoints=web"
+      - "traefik.http.routers.analytics.priority=110"
+      - "traefik.http.services.analytics.loadbalancer.server.port=8081"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: on-failure
+    depends_on:
+      - analytics
+    environment:
+      VITE_ANALYTICS_API_URL: ""
+      VITE_SHORTENER_API_URL: ""
+    ports:
+      - "5173:5173"
+    networks:
+      - shrinkme_net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.frontend.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.frontend.entrypoints=web"
+      - "traefik.http.routers.frontend.priority=1"
+      - "traefik.http.services.frontend.loadbalancer.server.port=5173"
+
+  traefik:
+    image: traefik:v3.1
+    restart: on-failure
+    command:
+      - "--configFile=/etc/traefik/traefik.yml"
+    ports:
+      - "80:80"
+      - "${TRAEFIK_DASHBOARD_PORT:-8085}:8080"
+    volumes:
+      - ./infra/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - shrinkme_net
+
+networks:
+  shrinkme_net:
+    name: shrinkme_net
+    driver: bridge
+
+volumes:
+  postgres_data:
